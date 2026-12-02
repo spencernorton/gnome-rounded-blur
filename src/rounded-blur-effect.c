@@ -1338,8 +1338,9 @@ paint_background (GbBlurEffect      *self,
       clutter_paint_node_add_texture_rectangle (background_node,
                                                 &(ClutterActorBox) {
                                                   0.f, 0.f,
-                                                  kawase_level_active (self->tex_width, 1),
-                                                  kawase_level_active (self->tex_height, 1),
+                                                  /* unfloored, so odd sizes keep an exact 2:1 sample */
+                                                  self->tex_width / 2.f,
+                                                  self->tex_height / 2.f,
                                                 },
                                                 0.f, 0.f,
                                                 (float) self->tex_width / bg_tex_w,
@@ -1408,6 +1409,10 @@ update_framebuffers (GbBlurEffect       *self,
       self->downscale_factor = downscale_factor;
       return updated;
     }
+
+  /* The Gaussian path reallocates the brightness and background targets the
+   * Kawase chain shares; drop the chain so its next use rebuilds around them. */
+  clear_kawase (self);
 
   downscale_factor = calculate_downscale_factor (width, height, self->radius);
 
