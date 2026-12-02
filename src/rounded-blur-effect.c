@@ -34,10 +34,11 @@ static const gchar *brightness_glsl =
 static const gchar *mask_glsl_declarations =
 "uniform float u_corner_radius;                                            \n"
 "uniform vec2  u_size;                                                     \n"
-"uniform float u_corner_exponent;                                          \n";
+"uniform float u_corner_exponent;                                          \n"
+"uniform vec2  u_uv_scale;                                                 \n";
 
 static const gchar *mask_glsl =
-"  vec2 uv = cogl_tex_coord_in[0].st;                                      \n"
+"  vec2 uv = cogl_tex_coord_in[0].st / max(u_uv_scale, vec2(1e-5));        \n"
 "  vec2 size = max(u_size, vec2(1.0));                                     \n"
 "  vec2 half_size = max(size * 0.5, vec2(0.5));                            \n"
 "  float radius = clamp(u_corner_radius,                                   \n"
@@ -92,39 +93,51 @@ static const gchar *dither_glsl =
 "                                 vec3(cogl_color_out.a));                 \n"
 "    }                                                                     \n";
 
+static const gchar *kawase_final_lookup_declarations =
+"uniform vec2 u_final_uv_min;                                              \n"
+"uniform vec2 u_final_uv_max;                                              \n";
+
+static const gchar *kawase_final_lookup_glsl =
+"  cogl_texel = texture2D (cogl_sampler,                                   \n"
+"                          clamp (cogl_tex_coord.st,                       \n"
+"                                 u_final_uv_min,                          \n"
+"                                 u_final_uv_max));                        \n";
+
 /* Dual Kawase blur (Marius Bjørge, SIGGRAPH 2015), using the kernels of KWin's
  * blur effect (src/plugins/blur/shaders/downsample.frag and upsample.frag).
- * `halfpixel` is half a texel of the texture being read; `offset` sets the
- * spread. Each pass reads one level and writes the next, at half or double size.
+ * `halfpixel` is half a texel of the texture being read; `uv_max` clamps taps
+ * inside the active sub-rect of a pooled target; `offset` sets the spread.
  */
 static const gchar *kawase_glsl_declarations =
 "uniform vec2 halfpixel;                                                   \n"
+"uniform vec2 uv_max;                                                      \n"
 "uniform float offset;                                                     \n";
 
 static const gchar *kawase_down_glsl =
 "  vec2 uv = cogl_tex_coord.st;                                            \n"
 "  vec2 o = halfpixel * offset;                                            \n"
-"  vec4 sum = texture2D (cogl_sampler, uv) * 4.0;                          \n"
-"  sum += texture2D (cogl_sampler, uv - o);                                \n"
-"  sum += texture2D (cogl_sampler, uv + o);                                \n"
-"  sum += texture2D (cogl_sampler, uv + vec2 (o.x, -o.y));                 \n"
-"  sum += texture2D (cogl_sampler, uv - vec2 (o.x, -o.y));                 \n"
+"  vec4 sum = texture2D (cogl_sampler, clamp (uv, halfpixel, uv_max)) * 4.0;\n"
+"  sum += texture2D (cogl_sampler, clamp (uv - o, halfpixel, uv_max));     \n"
+"  sum += texture2D (cogl_sampler, clamp (uv + o, halfpixel, uv_max));     \n"
+"  sum += texture2D (cogl_sampler, clamp (uv + vec2 (o.x, -o.y), halfpixel, uv_max));\n"
+"  sum += texture2D (cogl_sampler, clamp (uv - vec2 (o.x, -o.y), halfpixel, uv_max));\n"
 "  cogl_texel = sum / 8.0;                                                 \n";
 
 static const gchar *kawase_up_glsl =
 "  vec2 uv = cogl_tex_coord.st;                                            \n"
 "  vec2 o = halfpixel * offset;                                            \n"
-"  vec4 sum = texture2D (cogl_sampler, uv + vec2 (-o.x * 2.0, 0.0));       \n"
-"  sum += texture2D (cogl_sampler, uv + vec2 (-o.x, o.y)) * 2.0;           \n"
-"  sum += texture2D (cogl_sampler, uv + vec2 (0.0, o.y * 2.0));            \n"
-"  sum += texture2D (cogl_sampler, uv + vec2 (o.x, o.y)) * 2.0;            \n"
-"  sum += texture2D (cogl_sampler, uv + vec2 (o.x * 2.0, 0.0));            \n"
-"  sum += texture2D (cogl_sampler, uv + vec2 (o.x, -o.y)) * 2.0;           \n"
-"  sum += texture2D (cogl_sampler, uv + vec2 (0.0, -o.y * 2.0));           \n"
-"  sum += texture2D (cogl_sampler, uv + vec2 (-o.x, -o.y)) * 2.0;          \n"
+"  vec4 sum = texture2D (cogl_sampler, clamp (uv + vec2 (-o.x * 2.0, 0.0), halfpixel, uv_max));\n"
+"  sum += texture2D (cogl_sampler, clamp (uv + vec2 (-o.x, o.y), halfpixel, uv_max)) * 2.0;\n"
+"  sum += texture2D (cogl_sampler, clamp (uv + vec2 (0.0, o.y * 2.0), halfpixel, uv_max));\n"
+"  sum += texture2D (cogl_sampler, clamp (uv + vec2 (o.x, o.y), halfpixel, uv_max)) * 2.0;\n"
+"  sum += texture2D (cogl_sampler, clamp (uv + vec2 (o.x * 2.0, 0.0), halfpixel, uv_max));\n"
+"  sum += texture2D (cogl_sampler, clamp (uv + vec2 (o.x, -o.y), halfpixel, uv_max)) * 2.0;\n"
+"  sum += texture2D (cogl_sampler, clamp (uv + vec2 (0.0, -o.y * 2.0), halfpixel, uv_max));\n"
+"  sum += texture2D (cogl_sampler, clamp (uv + vec2 (-o.x, -o.y), halfpixel, uv_max)) * 2.0;\n"
 "  cogl_texel = sum / 12.0;                                                \n";
 
 #define KAWASE_MAX_ITERATIONS 4
+#define KAWASE_BUCKET_PX 128U
 
 #define MIN_DOWNSCALE_SIZE 256.f
 #define MAX_RADIUS 12.f
@@ -163,6 +176,7 @@ struct _GbBlurEffect
   int corner_radius_uniform;
   int mask_size_uniform;
   int corner_exponent_uniform;
+  int mask_uv_scale_uniform;
 
   GbBlurMode mode;
   float downscale_factor;
@@ -177,18 +191,19 @@ struct _GbBlurEffect
   guint unmap_release_id;
   guint unmap_release_delay_ms;
 
-  /* Dual Kawase chain for BACKGROUND mode. Every target is allocated when the
-   * size or pass count changes and reused on every other frame: no texture or
-   * framebuffer is created or freed per paint. down[i] is 1/2^(i+1) of the
-   * captured background; up[k] has the size of down[k]. */
+  /* Dual Kawase chain for BACKGROUND mode. Targets are bucket-allocated to
+   * KAWASE_BUCKET_PX multiples so resizing animations (e.g. dock magnification)
+   * reuse existing textures and framebuffers without per-frame reallocation. */
   gboolean use_kawase;
   int kawase_iterations;
   float kawase_offset;
   FramebufferData kawase_down[KAWASE_MAX_ITERATIONS];
   FramebufferData kawase_up[KAWASE_MAX_ITERATIONS - 1];
   CoglPipeline *kawase_bg_pipeline;
-  unsigned int kawase_alloc_width;
-  unsigned int kawase_alloc_height;
+  unsigned int kawase_cap_width;
+  unsigned int kawase_cap_height;
+  unsigned int kawase_active_width;
+  unsigned int kawase_active_height;
   int kawase_alloc_iterations;
   float kawase_alloc_offset;
 
@@ -209,12 +224,21 @@ struct _GbBlurEffect
   int kf_size_uniform;
   int kf_corner_exponent_uniform;
   int kf_dither_uniform;
+  int kf_uv_scale_uniform;
+  int kf_uv_min_uniform;
+  int kf_uv_max_uniform;
   float kf_brightness;
   float kf_corner_radius;
   float kf_corner_exponent;
   int kf_dither;
   float kf_width;
   float kf_height;
+  float kf_uv_scale_x;
+  float kf_uv_scale_y;
+  float kf_uv_min_x;
+  float kf_uv_min_y;
+  float kf_uv_max_x;
+  float kf_uv_max_y;
   float last_brightness;
   float last_corner_radius;
   float last_corner_exponent;
@@ -230,6 +254,7 @@ G_DEFINE_TYPE (GbBlurEffect, gb_blur_effect, CLUTTER_TYPE_EFFECT)
 
 /* NORVI_BLUR_ALGORITHM=gaussian restores the previous per-paint Gaussian path. */
 static gboolean kawase_disabled = FALSE;
+static gboolean debug_alloc = FALSE;
 
 enum {
   PROP_0,
@@ -325,6 +350,13 @@ create_kawase_final_pipeline (void)
       CoglSnippet *snippet;
 
       final_pipeline = create_mask_pipeline ();
+      snippet = cogl_snippet_new (COGL_SNIPPET_HOOK_TEXTURE_LOOKUP,
+                                  kawase_final_lookup_declarations,
+                                  NULL);
+      cogl_snippet_set_replace (snippet, kawase_final_lookup_glsl);
+      cogl_pipeline_add_layer_snippet (final_pipeline, 0, snippet);
+      g_object_unref (snippet);
+
       snippet = cogl_snippet_new (COGL_SNIPPET_HOOK_FRAGMENT,
                                   brightness_glsl_declarations,
                                   brightness_glsl);
@@ -344,9 +376,19 @@ create_kawase_final_pipeline (void)
 static void
 update_kawase_final (GbBlurEffect *self,
                      float          width,
-                     float          height)
+                     float          height,
+                     float          active_bw,
+                     float          active_bh,
+                     float          tex_bw,
+                     float          tex_bh)
 {
   CoglPipeline *p = self->kawase_final_pipeline;
+  float uv_scale_x = active_bw / MAX (tex_bw, 1.f);
+  float uv_scale_y = active_bh / MAX (tex_bh, 1.f);
+  float uv_min_x = 0.5f / MAX (tex_bw, 1.f);
+  float uv_min_y = 0.5f / MAX (tex_bh, 1.f);
+  float uv_max_x = MAX (0.5f, active_bw - 0.5f) / MAX (tex_bw, 1.f);
+  float uv_max_y = MAX (0.5f, active_bh - 0.5f) / MAX (tex_bh, 1.f);
 
   if (self->kf_brightness != self->brightness)
     {
@@ -380,6 +422,33 @@ update_kawase_final (GbBlurEffect *self,
       self->kf_height = height;
       if (self->kf_size_uniform > -1)
         cogl_pipeline_set_uniform_float (p, self->kf_size_uniform, 2, 1, size);
+    }
+  if (self->kf_uv_scale_x != uv_scale_x || self->kf_uv_scale_y != uv_scale_y)
+    {
+      const float scale[2] = { uv_scale_x, uv_scale_y };
+
+      self->kf_uv_scale_x = uv_scale_x;
+      self->kf_uv_scale_y = uv_scale_y;
+      if (self->kf_uv_scale_uniform > -1)
+        cogl_pipeline_set_uniform_float (p, self->kf_uv_scale_uniform, 2, 1, scale);
+    }
+  if (self->kf_uv_min_x != uv_min_x || self->kf_uv_min_y != uv_min_y)
+    {
+      const float uv_min[2] = { uv_min_x, uv_min_y };
+
+      self->kf_uv_min_x = uv_min_x;
+      self->kf_uv_min_y = uv_min_y;
+      if (self->kf_uv_min_uniform > -1)
+        cogl_pipeline_set_uniform_float (p, self->kf_uv_min_uniform, 2, 1, uv_min);
+    }
+  if (self->kf_uv_max_x != uv_max_x || self->kf_uv_max_y != uv_max_y)
+    {
+      const float uv_max[2] = { uv_max_x, uv_max_y };
+
+      self->kf_uv_max_x = uv_max_x;
+      self->kf_uv_max_y = uv_max_y;
+      if (self->kf_uv_max_uniform > -1)
+        cogl_pipeline_set_uniform_float (p, self->kf_uv_max_uniform, 2, 1, uv_max);
     }
 }
 
@@ -483,20 +552,62 @@ create_kawase_pipeline (gboolean up)
   return cogl_pipeline_copy (*base);
 }
 
+static unsigned int
+kawase_bucket_size (unsigned int dim)
+{
+  unsigned int d = MAX (dim, 16U);
+
+  return ((d + KAWASE_BUCKET_PX - 1U) / KAWASE_BUCKET_PX) * KAWASE_BUCKET_PX;
+}
+
+static gboolean
+kawase_capacity_fits (unsigned int active,
+                      unsigned int cap)
+{
+  unsigned int wanted;
+
+  if (active > cap)
+    return FALSE;
+
+  wanted = kawase_bucket_size (active);
+  if (cap >= 512U && cap > wanted * 2U)
+    return FALSE;
+
+  return TRUE;
+}
+
+static float
+kawase_level_active (unsigned int dim,
+                     int          shift)
+{
+  return MAX (1.f, floorf ((float) dim / (float) (1 << shift)));
+}
+
 static void
 set_kawase_uniforms (CoglPipeline *pipeline,
                      CoglTexture  *source,
+                     float         active_w,
+                     float         active_h,
                      float         offset)
 {
   int location;
+  float tex_w = (float) MAX (cogl_texture_get_width (source), 1);
+  float tex_h = (float) MAX (cogl_texture_get_height (source), 1);
   float halfpixel[2];
+  float uv_max[2];
 
-  halfpixel[0] = 0.5f / MAX (cogl_texture_get_width (source), 1);
-  halfpixel[1] = 0.5f / MAX (cogl_texture_get_height (source), 1);
+  halfpixel[0] = 0.5f / tex_w;
+  halfpixel[1] = 0.5f / tex_h;
+  uv_max[0] = MAX (0.5f, active_w - 0.5f) / tex_w;
+  uv_max[1] = MAX (0.5f, active_h - 0.5f) / tex_h;
 
   location = cogl_pipeline_get_uniform_location (pipeline, "halfpixel");
   if (location > -1)
     cogl_pipeline_set_uniform_float (pipeline, location, 2, 1, halfpixel);
+
+  location = cogl_pipeline_get_uniform_location (pipeline, "uv_max");
+  if (location > -1)
+    cogl_pipeline_set_uniform_float (pipeline, location, 2, 1, uv_max);
 
   location = cogl_pipeline_get_uniform_location (pipeline, "offset");
   if (location > -1)
@@ -551,45 +662,85 @@ clear_kawase (GbBlurEffect *self)
       g_clear_object (&self->kawase_up[k].pipeline);
     }
   g_clear_object (&self->kawase_bg_pipeline);
-  self->kawase_alloc_width = 0;
-  self->kawase_alloc_height = 0;
+  self->kawase_cap_width = 0;
+  self->kawase_cap_height = 0;
+  self->kawase_active_width = 0;
+  self->kawase_active_height = 0;
   self->kawase_alloc_iterations = 0;
 }
 
 static gboolean update_fbo (FramebufferData *data, unsigned int width,
                             unsigned int height, float downscale_factor);
 
-/* Allocate the chain for a capture of width x height, only when that size or the
- * pass count changed. Returns FALSE if a target could not be created. */
+static void
+sync_kawase_pass_uniforms (GbBlurEffect *self,
+                           unsigned int   width,
+                           unsigned int   height)
+{
+  int n = self->kawase_iterations;
+
+  set_kawase_uniforms (self->kawase_bg_pipeline, self->background_fb.texture,
+                       (float) width, (float) height, self->kawase_offset);
+  for (int i = 0; i < n; i++)
+    set_kawase_uniforms (self->kawase_down[i].pipeline,
+                         self->kawase_down[i].texture,
+                         kawase_level_active (width, i + 1),
+                         kawase_level_active (height, i + 1),
+                         self->kawase_offset);
+  for (int k = 0; k < n - 1; k++)
+    set_kawase_uniforms (self->kawase_up[k].pipeline,
+                         self->kawase_up[k].texture,
+                         kawase_level_active (width, k + 1),
+                         kawase_level_active (height, k + 1),
+                         self->kawase_offset);
+
+  self->kawase_active_width = width;
+  self->kawase_active_height = height;
+  self->kawase_alloc_offset = self->kawase_offset;
+}
+
+/* Allocate or reuse the pooled Kawase chain for an active capture of
+ * width x height. Reallocates textures/FBOs only when bucketed capacities or
+ * pass count change, avoiding per-frame VRAM churn during smooth resizes. */
 static gboolean
 update_kawase_fbos (GbBlurEffect *self,
                     unsigned int   width,
                     unsigned int   height)
 {
   int n = self->kawase_iterations;
+  unsigned int cap_w;
+  unsigned int cap_h;
 
-  if (self->kawase_alloc_width == width &&
-      self->kawase_alloc_height == height &&
+  if (kawase_capacity_fits (width, self->kawase_cap_width) &&
+      kawase_capacity_fits (height, self->kawase_cap_height) &&
       self->kawase_alloc_iterations == n &&
+      self->background_fb.framebuffer &&
+      self->brightness_fb.framebuffer &&
       self->kawase_down[0].framebuffer &&
       self->kawase_bg_pipeline)
     {
-      if (self->kawase_alloc_offset != self->kawase_offset)
-        {
-          set_kawase_uniforms (self->kawase_bg_pipeline, self->background_fb.texture,
-                               self->kawase_offset);
-          for (int i = 0; i < n; i++)
-            set_kawase_uniforms (self->kawase_down[i].pipeline,
-                                 self->kawase_down[i].texture, self->kawase_offset);
-          for (int k = 0; k < n - 1; k++)
-            set_kawase_uniforms (self->kawase_up[k].pipeline,
-                                 self->kawase_up[k].texture, self->kawase_offset);
-          self->kawase_alloc_offset = self->kawase_offset;
-        }
+      if (self->kawase_active_width != width ||
+          self->kawase_active_height != height ||
+          self->kawase_alloc_offset != self->kawase_offset)
+        sync_kawase_pass_uniforms (self, width, height);
       return TRUE;
     }
 
+  cap_w = kawase_bucket_size (width);
+  cap_h = kawase_bucket_size (height);
+  if (debug_alloc)
+    g_message ("gb-blur-alloc: active=%ux%u cap=%ux%u iter=%d",
+               width, height, cap_w, cap_h, n);
+
   clear_kawase (self);
+
+  if (!update_fbo (&self->brightness_fb, cap_w, cap_h, 2.f) ||
+      !update_fbo (&self->background_fb, cap_w, cap_h, 1.f))
+    return FALSE;
+
+  if (self->kawase_final_pipeline)
+    cogl_pipeline_set_layer_texture (self->kawase_final_pipeline, 0,
+                                     self->brightness_fb.texture);
 
   for (int i = 0; i < n; i++)
     {
@@ -597,9 +748,8 @@ update_kawase_fbos (GbBlurEffect *self,
 
       /* every level but the last is read by a downsample; the last by the first upsample */
       data->pipeline = create_kawase_pipeline (i == n - 1);
-      if (!update_fbo (data, width, height, (float) (1 << (i + 1))))
+      if (!update_fbo (data, cap_w, cap_h, (float) (1 << (i + 1))))
         return FALSE;
-      set_kawase_uniforms (data->pipeline, data->texture, self->kawase_offset);
     }
 
   for (int k = 0; k < n - 1; k++)
@@ -607,20 +757,17 @@ update_kawase_fbos (GbBlurEffect *self,
       FramebufferData *data = &self->kawase_up[k];
 
       data->pipeline = create_kawase_pipeline (TRUE);
-      if (!update_fbo (data, width, height, (float) (1 << (k + 1))))
+      if (!update_fbo (data, cap_w, cap_h, (float) (1 << (k + 1))))
         return FALSE;
-      set_kawase_uniforms (data->pipeline, data->texture, self->kawase_offset);
     }
 
   self->kawase_bg_pipeline = create_kawase_pipeline (FALSE);
   cogl_pipeline_set_layer_texture (self->kawase_bg_pipeline, 0, self->background_fb.texture);
-  set_kawase_uniforms (self->kawase_bg_pipeline, self->background_fb.texture,
-                       self->kawase_offset);
 
-  self->kawase_alloc_width = width;
-  self->kawase_alloc_height = height;
+  self->kawase_cap_width = cap_w;
+  self->kawase_cap_height = cap_h;
   self->kawase_alloc_iterations = n;
-  self->kawase_alloc_offset = self->kawase_offset;
+  sync_kawase_pass_uniforms (self, width, height);
 
   return TRUE;
 }
@@ -689,10 +836,16 @@ update_brightness_fbo (GbBlurEffect *self,
                        unsigned int   height,
                        float          downscale_factor)
 {
+  unsigned int expected_w = (unsigned int) floorf (width / downscale_factor);
+  unsigned int expected_h = (unsigned int) floorf (height / downscale_factor);
+
   if (self->tex_width == width &&
       self->tex_height == height &&
       self->downscale_factor == downscale_factor &&
-      self->brightness_fb.framebuffer)
+      self->brightness_fb.framebuffer &&
+      self->brightness_fb.texture &&
+      (unsigned int) cogl_texture_get_width (self->brightness_fb.texture) == expected_w &&
+      (unsigned int) cogl_texture_get_height (self->brightness_fb.texture) == expected_h)
     {
       return TRUE;
     }
@@ -709,7 +862,10 @@ update_background_fbo (GbBlurEffect *self,
 {
   if (self->tex_width == width &&
       self->tex_height == height &&
-      self->background_fb.framebuffer)
+      self->background_fb.framebuffer &&
+      self->background_fb.texture &&
+      (unsigned int) cogl_texture_get_width (self->background_fb.texture) == width &&
+      (unsigned int) cogl_texture_get_height (self->background_fb.texture) == height)
     {
       return TRUE;
     }
@@ -959,12 +1115,22 @@ add_blurred_pipeline (GbBlurEffect    *self,
 
   if (self->use_kawase && self->kawase_final_pipeline)
     {
-      update_kawase_final (self, width, height);
+      float bright_tex_w = (float) cogl_texture_get_width (self->brightness_fb.texture);
+      float bright_tex_h = (float) cogl_texture_get_height (self->brightness_fb.texture);
+      float bright_act_w = kawase_level_active (self->tex_width, 1);
+      float bright_act_h = kawase_level_active (self->tex_height, 1);
+
+      update_kawase_final (self, width, height,
+                           bright_act_w, bright_act_h,
+                           bright_tex_w, bright_tex_h);
       pipeline_node = clutter_pipeline_node_new (self->kawase_final_pipeline);
       clutter_paint_node_set_static_name (pipeline_node, "GbBlurEffect (cached)");
       clutter_paint_node_add_child (node, pipeline_node);
-      clutter_paint_node_add_rectangle (pipeline_node,
-                                        &(ClutterActorBox) { 0.f, 0.f, width, height });
+      clutter_paint_node_add_texture_rectangle (pipeline_node,
+                                                &(ClutterActorBox) { 0.f, 0.f, width, height },
+                                                0.f, 0.f,
+                                                bright_act_w / MAX (bright_tex_w, 1.f),
+                                                bright_act_h / MAX (bright_tex_h, 1.f));
       return;
     }
 
@@ -1042,19 +1208,26 @@ add_pass (ClutterPaintNode *parent,
           CoglPipeline     *composite_pipeline,
           float             parent_width,
           float             parent_height,
+          float             src_active_width,
+          float             src_active_height,
           const char       *name)
 {
   ClutterPaintNode *layer;
+  float src_tex_w = (float) MAX (cogl_texture_get_width (target->texture), 1);
+  float src_tex_h = (float) MAX (cogl_texture_get_height (target->texture), 1);
 
-  /* Render the children into `target`, then draw target's texture into the
-   * parent through `composite_pipeline`: that draw is the Kawase pass. */
+  /* Render the children into `target`, then draw target's active sub-rect into
+   * the parent through `composite_pipeline`: that draw is the Kawase pass. */
   layer = clutter_layer_node_new_to_framebuffer (target->framebuffer, composite_pipeline);
   clutter_paint_node_set_static_name (layer, name);
   clutter_paint_node_add_child (parent, layer);
-  clutter_paint_node_add_rectangle (layer,
-                                    &(ClutterActorBox) {
-                                      0.f, 0.f, parent_width, parent_height,
-                                    });
+  clutter_paint_node_add_texture_rectangle (layer,
+                                            &(ClutterActorBox) {
+                                              0.f, 0.f, parent_width, parent_height,
+                                            },
+                                            0.f, 0.f,
+                                            src_active_width / src_tex_w,
+                                            src_active_height / src_tex_h);
   clutter_paint_node_unref (layer);   /* the parent holds it */
   return layer;
 }
@@ -1062,7 +1235,7 @@ add_pass (ClutterPaintNode *parent,
 /* mask > brightness > up[0] > ... > up[n-2] > down[n-1] > ... > down[0]; the
  * captured background is added inside down[0] by paint_background(). Painting
  * runs innermost first, so the background is downsampled n times and upsampled
- * back to half size, all in targets that already exist. */
+ * back to half size, all in pooled targets that already exist. */
 static ClutterPaintNode *
 create_kawase_nodes (GbBlurEffect    *self,
                      ClutterPaintNode *node,
@@ -1071,40 +1244,57 @@ create_kawase_nodes (GbBlurEffect    *self,
   g_autoptr (ClutterPaintNode) mask_node = NULL;
   ClutterPaintNode *parent;
   float width, height, pw, ph;
+  float bright_tex_w, bright_tex_h, bright_act_w, bright_act_h;
   int n = self->kawase_alloc_iterations;
 
   clutter_actor_get_size (self->actor, &width, &height);
   (void) paint_opacity;                 /* always 255 in BACKGROUND mode */
 
-  update_kawase_final (self, width, height);
+  bright_tex_w = (float) cogl_texture_get_width (self->brightness_fb.texture);
+  bright_tex_h = (float) cogl_texture_get_height (self->brightness_fb.texture);
+  bright_act_w = kawase_level_active (self->tex_width, 1);
+  bright_act_h = kawase_level_active (self->tex_height, 1);
+
+  update_kawase_final (self, width, height,
+                       bright_act_w, bright_act_h,
+                       bright_tex_w, bright_tex_h);
   mask_node = clutter_layer_node_new_to_framebuffer (self->brightness_fb.framebuffer,
                                                      self->kawase_final_pipeline);
   clutter_paint_node_set_static_name (mask_node, "GbBlurEffect (final: brightness + mask)");
   clutter_paint_node_add_child (node, mask_node);
-  clutter_paint_node_add_rectangle (mask_node,
-                                    &(ClutterActorBox) { 0.f, 0.f, width, height });
+  clutter_paint_node_add_texture_rectangle (mask_node,
+                                            &(ClutterActorBox) { 0.f, 0.f, width, height },
+                                            0.f, 0.f,
+                                            bright_act_w / MAX (bright_tex_w, 1.f),
+                                            bright_act_h / MAX (bright_tex_h, 1.f));
   parent = mask_node;
-  pw = cogl_texture_get_width (self->brightness_fb.texture);
-  ph = cogl_texture_get_height (self->brightness_fb.texture);
+  pw = bright_act_w;
+  ph = bright_act_h;
 
   /* upsample chain, outermost (largest) first */
   for (int k = 0; k < n - 1; k++)
     {
       FramebufferData *up = &self->kawase_up[k];
+      float up_act_w = kawase_level_active (self->tex_width, k + 1);
+      float up_act_h = kawase_level_active (self->tex_height, k + 1);
 
-      parent = add_pass (parent, up, up->pipeline, pw, ph, "GbBlurEffect (kawase up)");
-      pw = cogl_texture_get_width (up->texture);
-      ph = cogl_texture_get_height (up->texture);
+      parent = add_pass (parent, up, up->pipeline, pw, ph, up_act_w, up_act_h,
+                         "GbBlurEffect (kawase up)");
+      pw = up_act_w;
+      ph = up_act_h;
     }
 
   /* downsample chain, smallest first */
   for (int i = n - 1; i >= 0; i--)
     {
       FramebufferData *down = &self->kawase_down[i];
+      float down_act_w = kawase_level_active (self->tex_width, i + 1);
+      float down_act_h = kawase_level_active (self->tex_height, i + 1);
 
-      parent = add_pass (parent, down, down->pipeline, pw, ph, "GbBlurEffect (kawase down)");
-      pw = cogl_texture_get_width (down->texture);
-      ph = cogl_texture_get_height (down->texture);
+      parent = add_pass (parent, down, down->pipeline, pw, ph, down_act_w, down_act_h,
+                         "GbBlurEffect (kawase down)");
+      pw = down_act_w;
+      ph = down_act_h;
     }
 
   self->cache_flags |= BLUR_APPLIED;
@@ -1140,12 +1330,31 @@ paint_background (GbBlurEffect      *self,
                                                             : self->background_fb.pipeline);
   clutter_paint_node_set_static_name (background_node, "GbBlurEffect (background)");
   clutter_paint_node_add_child (node, background_node);
-  clutter_paint_node_add_rectangle (background_node,
-                                    &(ClutterActorBox) {
-                                      0.f, 0.f,
-                                      self->tex_width / self->downscale_factor,
-                                      self->tex_height / self->downscale_factor,
-                                    });
+  if (self->use_kawase)
+    {
+      float bg_tex_w = (float) MAX (cogl_texture_get_width (self->background_fb.texture), 1);
+      float bg_tex_h = (float) MAX (cogl_texture_get_height (self->background_fb.texture), 1);
+
+      clutter_paint_node_add_texture_rectangle (background_node,
+                                                &(ClutterActorBox) {
+                                                  0.f, 0.f,
+                                                  /* unfloored, so odd sizes keep an exact 2:1 sample */
+                                                  self->tex_width / 2.f,
+                                                  self->tex_height / 2.f,
+                                                },
+                                                0.f, 0.f,
+                                                (float) self->tex_width / bg_tex_w,
+                                                (float) self->tex_height / bg_tex_h);
+    }
+  else
+    {
+      clutter_paint_node_add_rectangle (background_node,
+                                        &(ClutterActorBox) {
+                                          0.f, 0.f,
+                                          self->tex_width / self->downscale_factor,
+                                          self->tex_height / self->downscale_factor,
+                                        });
+    }
 
   /* Blit node */
   src = clutter_paint_context_get_framebuffer (paint_context);
@@ -1194,18 +1403,16 @@ update_framebuffers (GbBlurEffect       *self,
       self->kawase_offset = offset;
       downscale_factor = 2.f;           /* the result lives at half size */
 
-      updated = update_brightness_fbo (self, width, height, downscale_factor) &&
-                update_background_fbo (self, width, height);
-      self->tex_width = width;
-      self->tex_height = height;
+      updated = update_kawase_fbos (self, (unsigned int) width, (unsigned int) height);
+      self->tex_width = (unsigned int) width;
+      self->tex_height = (unsigned int) height;
       self->downscale_factor = downscale_factor;
-      if (updated && self->kawase_final_pipeline &&
-          cogl_pipeline_get_layer_texture (self->kawase_final_pipeline, 0) !=
-          self->brightness_fb.texture)
-        cogl_pipeline_set_layer_texture (self->kawase_final_pipeline, 0,
-                                         self->brightness_fb.texture);
-      return updated && update_kawase_fbos (self, width, height);
+      return updated;
     }
+
+  /* The Gaussian path reallocates the brightness and background targets the
+   * Kawase chain shares; drop the chain so its next use rebuilds around them. */
+  clear_kawase (self);
 
   downscale_factor = calculate_downscale_factor (width, height, self->radius);
 
@@ -1603,6 +1810,7 @@ gb_blur_effect_class_init (GbBlurEffectClass *klass)
   meta_class->set_actor = gb_blur_effect_set_actor;
 
   kawase_disabled = g_strcmp0 (g_getenv ("NORVI_BLUR_ALGORITHM"), "gaussian") == 0;
+  debug_alloc = g_strcmp0 (g_getenv ("NORVI_BLUR_DEBUG_ALLOC"), "1") == 0;
 
   effect_class->paint_node = gb_blur_effect_paint_node;
 
@@ -1674,6 +1882,14 @@ gb_blur_effect_init (GbBlurEffect *self)
     cogl_pipeline_get_uniform_location (self->mask_fb.pipeline, "u_size");
   self->corner_exponent_uniform =
     cogl_pipeline_get_uniform_location (self->mask_fb.pipeline, "u_corner_exponent");
+  self->mask_uv_scale_uniform =
+    cogl_pipeline_get_uniform_location (self->mask_fb.pipeline, "u_uv_scale");
+  if (self->mask_uv_scale_uniform > -1)
+    {
+      const float unit_scale[2] = { 1.f, 1.f };
+      cogl_pipeline_set_uniform_float (self->mask_fb.pipeline,
+                                       self->mask_uv_scale_uniform, 2, 1, unit_scale);
+    }
 
   self->kawase_final_pipeline = create_kawase_final_pipeline ();
   self->kf_brightness_uniform =
@@ -1686,8 +1902,17 @@ gb_blur_effect_init (GbBlurEffect *self)
     cogl_pipeline_get_uniform_location (self->kawase_final_pipeline, "u_corner_exponent");
   self->kf_dither_uniform =
     cogl_pipeline_get_uniform_location (self->kawase_final_pipeline, "u_dither");
+  self->kf_uv_scale_uniform =
+    cogl_pipeline_get_uniform_location (self->kawase_final_pipeline, "u_uv_scale");
+  self->kf_uv_min_uniform =
+    cogl_pipeline_get_uniform_location (self->kawase_final_pipeline, "u_final_uv_min");
+  self->kf_uv_max_uniform =
+    cogl_pipeline_get_uniform_location (self->kawase_final_pipeline, "u_final_uv_max");
   self->kf_brightness = self->kf_corner_radius = self->kf_corner_exponent = -1.f;
   self->kf_width = self->kf_height = -1.f;
+  self->kf_uv_scale_x = self->kf_uv_scale_y = -1.f;
+  self->kf_uv_min_x = self->kf_uv_min_y = -1.f;
+  self->kf_uv_max_x = self->kf_uv_max_y = -1.f;
   self->kf_dither = -1;
   self->last_brightness = self->last_corner_radius = self->last_corner_exponent = -1.f;
   self->last_mask_width = self->last_mask_height = -1.f;

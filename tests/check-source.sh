@@ -26,4 +26,8 @@ fi
 require src/rounded-blur-effect.c '  g_clear_handle_id (&self->unmap_release_id, g_source_remove);'
 require src/rounded-blur-effect.c '    cogl_pipeline_set_layer_null_texture (self->kawase_final_pipeline, 0);'
 
+# The Gaussian fallback reallocates targets the pooled Kawase chain shares.
+awk '/^update_framebuffers /,/^}/' src/rounded-blur-effect.c | grep -Fq '  clear_kawase (self);' ||
+  { echo "the Gaussian path no longer drops the pooled Kawase chain" >&2; exit 1; }
+
 echo "source invariants: ok"
