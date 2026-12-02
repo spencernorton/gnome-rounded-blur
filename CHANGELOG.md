@@ -2,7 +2,7 @@
 
 All notable changes to this packaging of GNOME Rounded Blur are documented here.
 
-## Unreleased
+## 2.2.0 — 2026-12-01
 
 - Background blur keeps its offscreen framebuffers in 128 px size buckets, so
   an actor that resizes every frame, such as a magnifying dock, reuses its GPU
