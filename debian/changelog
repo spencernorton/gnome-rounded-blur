@@ -1,3 +1,10 @@
+gnome-rounded-blur (2.2.0-1) resolute; urgency=medium
+
+  * Pool background blur framebuffers in 128 px size buckets so actors that
+    resize every frame, such as a magnifying dock, reuse their GPU textures.
+
+ -- NorviTechGH <12041021+NorviTechGH@users.noreply.github.com>  Tue, 01 Dec 2026 19:00:00 -0700
+
 gnome-rounded-blur (2.1.0-1) resolute; urgency=medium
 
   * Release automatic unmapped blur target reclamation, pipeline texture
