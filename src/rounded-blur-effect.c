@@ -139,6 +139,17 @@ static const gchar *kawase_up_glsl =
 #define KAWASE_MAX_ITERATIONS 4
 #define KAWASE_BUCKET_PX 128U
 
+/* A clone (an overview preview, a workspace slide) can move every frame. Its
+ * backdrop is blurred too heavily to show a capture a few frames old, so
+ * capture at about 30 Hz and spread the panes over the frames in between. */
+#define CLONE_CAPTURE_INTERVAL_US 32000
+#define CLONE_CAPTURE_SLOTS 4
+/* A window on every workspace has several clones in one frame. */
+#define CLONE_BOXES 16
+#define CLONE_MAX_SETTLES 4
+/* Workspace thumbnails draw a window at a few percent of its size. */
+#define CLONE_MIN_SCALE 0.08f
+
 #define MIN_DOWNSCALE_SIZE 256.f
 #define MAX_RADIUS 12.f
 
@@ -213,6 +224,21 @@ struct _GbBlurEffect
    * Off by default, so callers that never invalidate keep re-blurring. */
   gboolean cache_background;
   gboolean background_dirty;
+
+  /* Size in framebuffer pixels of the last capture. Differs from tex_width x
+   * tex_height only when a scaled clone was captured. */
+  unsigned int capture_width;
+  unsigned int capture_height;
+  unsigned int bg_active_width;
+  unsigned int bg_active_height;
+  gboolean cache_clone;
+  int64_t clone_next_capture_us;
+  int64_t clone_painted_us;
+  guint clone_settle_id;
+  unsigned int clone_settles;
+  gboolean clone_settling;
+  ClutterActorBox clone_boxes[CLONE_BOXES];
+  unsigned int clone_box_next;
 
   /* Kawase final stage: brightness and the rounded mask in one pass that reads
    * brightness_fb directly (no separate mask target). Uniforms are written only
@@ -667,6 +693,8 @@ clear_kawase (GbBlurEffect *self)
   self->kawase_active_width = 0;
   self->kawase_active_height = 0;
   self->kawase_alloc_iterations = 0;
+  self->bg_active_width = 0;
+  self->bg_active_height = 0;
 }
 
 static gboolean update_fbo (FramebufferData *data, unsigned int width,
@@ -679,8 +707,6 @@ sync_kawase_pass_uniforms (GbBlurEffect *self,
 {
   int n = self->kawase_iterations;
 
-  set_kawase_uniforms (self->kawase_bg_pipeline, self->background_fb.texture,
-                       (float) width, (float) height, self->kawase_offset);
   for (int i = 0; i < n; i++)
     set_kawase_uniforms (self->kawase_down[i].pipeline,
                          self->kawase_down[i].texture,
@@ -697,6 +723,26 @@ sync_kawase_pass_uniforms (GbBlurEffect *self,
   self->kawase_active_width = width;
   self->kawase_active_height = height;
   self->kawase_alloc_offset = self->kawase_offset;
+  /* the first pass reads the capture: see sync_capture_uniforms() */
+  self->bg_active_width = 0;
+  self->bg_active_height = 0;
+}
+
+/* The first pass stretches the capture over the half-size target, so a scaled
+ * clone is blurred in proportion to the window, and through the same targets. */
+static void
+sync_capture_uniforms (GbBlurEffect *self)
+{
+  if (self->bg_active_width == self->capture_width &&
+      self->bg_active_height == self->capture_height)
+    return;
+
+  set_kawase_uniforms (self->kawase_bg_pipeline, self->background_fb.texture,
+                       (float) self->capture_width, (float) self->capture_height,
+                       self->kawase_offset * (float) self->capture_width /
+                       (float) MAX (self->tex_width, 1));
+  self->bg_active_width = self->capture_width;
+  self->bg_active_height = self->capture_height;
 }
 
 /* Allocate or reuse the pooled Kawase chain for an active capture of
@@ -971,6 +1017,7 @@ release_framebuffers (GbBlurEffect *self)
   self->background_dirty = TRUE;
   self->cache_view = NULL;
   self->cache_complete = FALSE;
+  self->cache_clone = FALSE;
   self->tex_width = 0;
   self->tex_height = 0;
   self->downscale_factor = 1.f;
@@ -985,6 +1032,16 @@ on_unmap_release_timeout (gpointer user_data)
 
   if (self->actor && clutter_actor_is_mapped (self->actor))
     return G_SOURCE_REMOVE;
+
+  /* A clone can keep painting an unmapped actor. */
+  if (g_get_monotonic_time () - self->clone_painted_us <
+      (int64_t) self->unmap_release_delay_ms * 1000)
+    {
+      self->unmap_release_id = g_timeout_add (self->unmap_release_delay_ms,
+                                              on_unmap_release_timeout,
+                                              self);
+      return G_SOURCE_REMOVE;
+    }
 
   release_framebuffers (self);
   return G_SOURCE_REMOVE;
@@ -1010,6 +1067,11 @@ on_actor_mapped_changed (ClutterActor *actor,
 {
   (void) pspec;
 
+  /* Clutter maps an unmapped actor for the length of each clone paint. Nothing
+   * behind the clone changed. */
+  if (clutter_actor_is_in_clone_paint (actor))
+    return;
+
   if (clutter_actor_is_mapped (actor))
     {
       cancel_unmap_release (self);
@@ -1024,6 +1086,41 @@ on_actor_mapped_changed (ClutterActor *actor,
 }
 
 static void
+cancel_clone_settle (GbBlurEffect *self)
+{
+  g_clear_handle_id (&self->clone_settle_id, g_source_remove);
+}
+
+static gboolean
+on_clone_settle (gpointer user_data)
+{
+  GbBlurEffect *self = GB_BLUR_EFFECT (user_data);
+
+  self->clone_settle_id = 0;
+  self->clone_settles++;
+  self->clone_settling = TRUE;
+  if (self->actor)
+    clutter_effect_queue_repaint (CLUTTER_EFFECT (self));
+
+  return G_SOURCE_REMOVE;
+}
+
+/* A clone painted an older capture. If it stops here, capture it once more.
+ * Every capture cancels this, so it never fires while the clone moves. */
+static void
+schedule_clone_settle (GbBlurEffect *self,
+                       int64_t       now_us)
+{
+  int64_t due_us = self->clone_next_capture_us + CLONE_CAPTURE_INTERVAL_US;
+
+  if (self->clone_settle_id || self->clone_settles >= CLONE_MAX_SETTLES)
+    return;
+
+  self->clone_settle_id = g_timeout_add (MAX (0, due_us - now_us) / 1000 + 1,
+                                         on_clone_settle, self);
+}
+
+static void
 gb_blur_effect_set_actor (ClutterActorMeta *meta,
                            ClutterActor     *actor)
 {
@@ -1031,6 +1128,7 @@ gb_blur_effect_set_actor (ClutterActorMeta *meta,
   ClutterActorMetaClass *meta_class;
 
   cancel_unmap_release (self);
+  cancel_clone_settle (self);
   if (self->actor)
     g_clear_signal_handler (&self->actor_mapped_id, self->actor);
 
@@ -1098,6 +1196,52 @@ update_actor_box (GbBlurEffect       *self,
     }
 
   clutter_actor_box_clamp_to_pixel (source_actor_box);
+}
+
+/* Where a clone of the actor lands in the framebuffer being painted. The actor's
+ * own stage position says where the window is, not where its clone is drawn. */
+static void
+update_clone_box (GbBlurEffect        *self,
+                  ClutterPaintContext *paint_context,
+                  ClutterActorBox     *box)
+{
+  CoglFramebuffer *framebuffer = clutter_paint_context_get_framebuffer (paint_context);
+  graphene_matrix_t modelview, projection, transform;
+  float viewport[4];
+  float width, height;
+
+  clutter_actor_get_size (self->actor, &width, &height);
+  cogl_framebuffer_get_modelview_matrix (framebuffer, &modelview);
+  cogl_framebuffer_get_projection_matrix (framebuffer, &projection);
+  cogl_framebuffer_get_viewport4fv (framebuffer, viewport);
+  graphene_matrix_multiply (&modelview, &projection, &transform);
+
+  for (int i = 0; i < 4; i++)
+    {
+      float x = (i & 1) ? width : 0.f;
+      float y = (i & 2) ? height : 0.f;
+      float z = 0.f;
+      float w = 1.f;
+
+      cogl_graphene_matrix_project_point (&transform, &x, &y, &z, &w);
+      x = viewport[0] + (x / w + 1.f) / 2.f * viewport[2];
+      y = viewport[1] + (1.f - (y / w + 1.f) / 2.f) * viewport[3];
+
+      if (i == 0)
+        {
+          box->x1 = box->x2 = x;
+          box->y1 = box->y2 = y;
+        }
+      else
+        {
+          box->x1 = MIN (box->x1, x);
+          box->y1 = MIN (box->y1, y);
+          box->x2 = MAX (box->x2, x);
+          box->y2 = MAX (box->y2, y);
+        }
+    }
+
+  clutter_actor_box_clamp_to_pixel (box);
 }
 
 static void
@@ -1343,8 +1487,8 @@ paint_background (GbBlurEffect      *self,
                                                   self->tex_height / 2.f,
                                                 },
                                                 0.f, 0.f,
-                                                (float) self->tex_width / bg_tex_w,
-                                                (float) self->tex_height / bg_tex_h);
+                                                (float) self->capture_width / bg_tex_w,
+                                                (float) self->capture_height / bg_tex_h);
     }
   else
     {
@@ -1372,9 +1516,11 @@ paint_background (GbBlurEffect      *self,
 static gboolean
 update_framebuffers (GbBlurEffect       *self,
                      ClutterPaintContext *paint_context,
-                     ClutterActorBox     *source_actor_box)
+                     ClutterActorBox     *source_actor_box,
+                     gboolean             clone)
 {
   gboolean updated = FALSE;
+  float capture_width, capture_height;
   float downscale_factor;
   float height = -1;
   float width = -1;
@@ -1385,6 +1531,21 @@ update_framebuffers (GbBlurEffect       *self,
    * pixel. Keep its targets for the next frame and paint the actor directly. */
   if (width < 1.f || height < 1.f)
     return FALSE;
+
+  capture_width = width;
+  capture_height = height;
+  if (clone)
+    {
+      /* Blur at the window's own size, so entering and leaving the overview
+       * keeps the window's targets. */
+      ClutterStageView *view = clutter_paint_context_get_stage_view (paint_context);
+      float scale = view ? clutter_stage_view_get_scale (view) : 1.f;
+
+      clutter_actor_get_size (self->actor, &width, &height);
+      /* an enlarged clone needs room for its whole capture */
+      width = MAX (capture_width, roundf (width * scale));
+      height = MAX (capture_height, roundf (height * scale));
+    }
 
   /* Kawase works at half size and below; a capture under 4 px in either
    * direction keeps the full-resolution Gaussian path instead. */
@@ -1407,6 +1568,12 @@ update_framebuffers (GbBlurEffect       *self,
       self->tex_width = (unsigned int) width;
       self->tex_height = (unsigned int) height;
       self->downscale_factor = downscale_factor;
+      if (updated)
+        {
+          self->capture_width = CLAMP ((unsigned int) capture_width, 1U, self->tex_width);
+          self->capture_height = CLAMP ((unsigned int) capture_height, 1U, self->tex_height);
+          sync_capture_uniforms (self);
+        }
       return updated;
     }
 
@@ -1543,6 +1710,100 @@ box_within_view (ClutterPaintContext *paint_context,
          box->x2 <= layout.width * scale && box->y2 <= layout.height * scale;
 }
 
+/* Whether a clone is somewhere it was not just painted. Several resting clones
+ * alternate between the same boxes, and must not look like motion. */
+static gboolean
+clone_moved (GbBlurEffect          *self,
+             const ClutterActorBox *box)
+{
+  for (unsigned int i = 0; i < CLONE_BOXES; i++)
+    {
+      if (clutter_actor_box_equal (box, &self->clone_boxes[i]))
+        return FALSE;
+    }
+
+  self->clone_boxes[self->clone_box_next++ % CLONE_BOXES] = *box;
+  return TRUE;
+}
+
+typedef enum
+{
+  CLONE_SKIP,
+  CLONE_REUSE,
+  CLONE_CAPTURE,
+} CloneAction;
+
+/* Decide how to paint one clone of a cached background blur. */
+static CloneAction
+prepare_clone (GbBlurEffect        *self,
+               ClutterPaintContext *paint_context,
+               ClutterActorBox     *box)
+{
+  static unsigned int next_slot = 0;
+  ClutterStageView *view = clutter_paint_context_get_stage_view (paint_context);
+  float view_scale = view ? clutter_stage_view_get_scale (view) : 1.f;
+  gboolean cached, moving;
+  int64_t now;
+  float width, height;
+
+  update_clone_box (self, paint_context, box);
+  clutter_actor_get_size (self->actor, &width, &height);
+
+  cached = self->cache_background && self->use_kawase &&
+           (self->cache_flags & BLUR_APPLIED) != 0 &&
+           self->kawase_alloc_iterations > 0;
+
+  if (clutter_actor_box_get_width (box) < width * view_scale * CLONE_MIN_SCALE)
+    return cached ? CLONE_REUSE : CLONE_SKIP;
+
+  now = g_get_monotonic_time ();
+  self->clone_painted_us = now;
+
+  if (!self->cache_background || !cached ||
+      /* a capture that would be painted at a different resolution */
+      fabsf (width * view_scale - (float) self->tex_width) > 1.f ||
+      fabsf (height * view_scale - (float) self->tex_height) > 1.f)
+    {
+      self->clone_next_capture_us = now + CLONE_CAPTURE_INTERVAL_US +
+        (next_slot++ % CLONE_CAPTURE_SLOTS) * (CLONE_CAPTURE_INTERVAL_US / CLONE_CAPTURE_SLOTS);
+      return CLONE_CAPTURE;
+    }
+
+  if (!self->cache_clone && !self->background_dirty)
+    {
+      /* The first clone of a window starts where the window was. */
+      self->cache_clone = TRUE;
+      self->clone_next_capture_us = now +
+        (1 + next_slot++ % CLONE_CAPTURE_SLOTS) * (CLONE_CAPTURE_INTERVAL_US / CLONE_CAPTURE_SLOTS);
+    }
+
+  moving = clone_moved (self, box);
+  if (!moving)
+    self->clone_settles = 0;
+
+  if (!self->background_dirty &&
+      clutter_actor_box_equal (box, &self->cache_box) &&
+      view == self->cache_view)
+    return CLONE_REUSE;
+
+  /* Only a moving clone may show an older capture. One at rest is drawn with
+   * its own, even when another clone of the window was captured last. */
+  if (moving && self->cache_clone && now < self->clone_next_capture_us)
+    {
+      schedule_clone_settle (self, now);
+      return CLONE_REUSE;
+    }
+
+  /* Count only settles that follow one another, in case more clones than
+   * CLONE_BOXES ever make a window at rest look like it moves. */
+  if (!self->clone_settling)
+    self->clone_settles = 0;
+  self->clone_settling = FALSE;
+  cancel_clone_settle (self);
+  self->clone_next_capture_us = now + CLONE_CAPTURE_INTERVAL_US;
+  return CLONE_CAPTURE;
+}
+
 static void
 gb_blur_effect_paint_node (ClutterEffect           *effect,
                               ClutterPaintNode        *node,
@@ -1551,14 +1812,21 @@ gb_blur_effect_paint_node (ClutterEffect           *effect,
 {
   GbBlurEffect *self = GB_BLUR_EFFECT (effect);
   uint8_t paint_opacity;
+  gboolean clone;
 
   g_assert (self->actor != NULL);
 
-  cancel_unmap_release (self);
+  clone = self->mode == GB_BLUR_MODE_BACKGROUND && !kawase_disabled &&
+          clutter_actor_is_in_clone_paint (self->actor);
+
+  if (!clone)
+    cancel_unmap_release (self);
 
   if (self->radius > 0)
     {
       g_autoptr (ClutterPaintNode) blur_node = NULL;
+      CloneAction clone_action = CLONE_CAPTURE;
+      ClutterActorBox clone_box;
 
       switch (self->mode)
         {
@@ -1575,7 +1843,13 @@ gb_blur_effect_paint_node (ClutterEffect           *effect,
           break;
         }
 
-      if (self->mode == GB_BLUR_MODE_BACKGROUND && self->cache_background &&
+      if (clone)
+        {
+          clone_action = prepare_clone (self, paint_context, &clone_box);
+          if (clone_action == CLONE_SKIP)
+            goto fail;
+        }
+      else if (self->mode == GB_BLUR_MODE_BACKGROUND && self->cache_background &&
           !clutter_paint_context_get_stage_view (paint_context))
         {
           /* Offscreen paint (a screenshot, or a window screencast painting the
@@ -1589,22 +1863,26 @@ gb_blur_effect_paint_node (ClutterEffect           *effect,
           ClutterActorBox box;
 
           update_actor_box (self, paint_context, &box);
-          if (!box_within_view (paint_context, &box) ||
+          if (self->cache_clone ||
+              !box_within_view (paint_context, &box) ||
               !clutter_actor_box_equal (&box, &self->cache_box) ||
               clutter_paint_context_get_stage_view (paint_context) != self->cache_view)
             self->background_dirty = TRUE;
         }
 
-      if (needs_repaint (self, flags))
+      if (clone ? clone_action == CLONE_CAPTURE : needs_repaint (self, flags))
         {
           ClutterActorBox source_actor_box;
 
-          update_actor_box (self, paint_context, &source_actor_box);
+          if (clone)
+            source_actor_box = clone_box;
+          else
+            update_actor_box (self, paint_context, &source_actor_box);
 
           /* Failing to create or update the offscreen framebuffers prevents
            * the entire effect to be applied.
            */
-          if (!update_framebuffers (self, paint_context, &source_actor_box))
+          if (!update_framebuffers (self, paint_context, &source_actor_box, clone))
             goto fail;
 
           blur_node = self->use_kawase ? create_kawase_nodes (self, node, paint_opacity)
@@ -1620,7 +1898,8 @@ gb_blur_effect_paint_node (ClutterEffect           *effect,
               paint_background (self, blur_node, paint_context, &source_actor_box);
               self->cache_box = source_actor_box;
               self->cache_view = clutter_paint_context_get_stage_view (paint_context);
-              self->cache_complete = self->cache_view != NULL &&
+              self->cache_clone = clone;
+              self->cache_complete = !clone && self->cache_view != NULL &&
                                      box_within_view (paint_context, &source_actor_box);
               self->background_dirty = FALSE;
               break;
@@ -1645,7 +1924,9 @@ gb_blur_effect_paint_node (ClutterEffect           *effect,
           break;
         }
 
-      if (!clutter_actor_is_mapped (self->actor))
+      /* A clone paints a mapped actor, whatever the window's own state. The
+       * timeout finds out, and the clone's targets exist by now. */
+      if (clone ? !self->unmap_release_id : !clutter_actor_is_mapped (self->actor))
         schedule_unmap_release (self);
 
       return;
@@ -1666,6 +1947,7 @@ gb_blur_effect_dispose (GObject *object)
   G_OBJECT_CLASS (gb_blur_effect_parent_class)->dispose (object);
 
   cancel_unmap_release (self);
+  cancel_clone_settle (self);
   if (self->actor)
     {
       g_clear_signal_handler (&self->actor_mapped_id, self->actor);
