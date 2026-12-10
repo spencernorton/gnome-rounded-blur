@@ -2,6 +2,14 @@
 
 All notable changes to this packaging of GNOME Rounded Blur are documented here.
 
+## Unreleased
+
+- Background blur painted through a clone, such as an overview preview,
+  samples what is behind the clone. It sampled the source window's own place
+  on the stage.
+- A moving clone reuses its cached backdrop for a few frames, and Clutter
+  mapping a hidden window to paint its clone no longer discards the cache.
+
 ## 2.2.0 — 2026-12-01
 
 - Background blur keeps its offscreen framebuffers in 128 px size buckets, so
