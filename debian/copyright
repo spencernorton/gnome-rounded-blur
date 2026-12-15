@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: gnome-rounded-blur
 Upstream-Contact: https://github.com/kancko/gnome-rounded-blur
-Source: https://github.com/spencercnorton/gnome-rounded-blur
+Source: https://github.com/spencernorton/gnome-rounded-blur
 
 Files: *
 Copyright: 2026 kancko and contributors
