@@ -4,6 +4,7 @@ All notable changes to this packaging of GNOME Rounded Blur are documented here.
 
 ## Unreleased
 
+- The package recommends `norvi-archive-keyring`, names NorviTech as its maintainer and links the repository under its current address.
 - Background blur painted through a clone, such as an overview preview,
   samples what is behind the clone. It sampled the source window's own place
   on the stage.
